@@ -97,85 +97,256 @@ CONST_APTR GetPropValueRecursive(APTR key, CONST_STRPTR property, APTR DeviceTre
     return NULL;
 }
 
+/* m68k address of the low word of the system timer (1 MHz), which the timeouts
+   of the mailbox are counted with, and of the power management block, which
+   holds the watchdog used to reboot the Raspberry Pi. NULL when not found */
+APTR MailBoxTimer;
+APTR PMBase;
+
+/* The window of the SoC peripherals that holds the mailbox: its address on
+   the VideoCore bus, where the m68k sees it, and its size. Where Emu68 maps
+   it depends on the board and on the build of Emu68 (0xf2000000 on a Pi 3 or
+   a Pi 4), so nothing is assumed: it comes from the device tree */
+static ULONG PeriBus, PeriCpu, PeriSize;
+
+/* m68k address of a peripheral given by its address on the VideoCore bus,
+   0 when it is not in the window of the mailbox */
+static ULONG PeriAddress(ULONG bus)
+{
+    if (PeriSize != 0 && bus >= PeriBus && bus - PeriBus < PeriSize)
+        return PeriCpu + (bus - PeriBus);
+
+    return 0;
+}
+
+/* TRUE when "name" is one of the strings of the "compatible" property of the key */
+static BOOL IsCompatible(APTR key, CONST_STRPTR name, APTR DeviceTreeBase)
+{
+    APTR prop = DT_FindProperty(key, "compatible");
+    CONST_STRPTR s = prop ? DT_GetPropValue(prop) : NULL;
+    LONG left = prop ? (LONG)DT_GetPropLen(prop) : 0;
+
+    while (s != NULL && left > 0)
+    {
+        CONST_STRPTR a = s, b = name;
+
+        while (*a != 0 && *a == *b) { a++; b++; }
+
+        if (*a == *b)
+            return TRUE;
+
+        while (*a != 0) a++;
+
+        left -= (a + 1) - s;
+        s = a + 1;
+    }
+
+    return FALSE;
+}
+
+/* VideoCore bus address of the node an alias points to (the first address of
+   its "reg"), 0 when there is none. *node gets the key, to be closed by the caller */
+static ULONG AliasBusAddress(CONST_STRPTR alias, APTR *node, APTR DeviceTreeBase)
+{
+    ULONG bus = 0;
+    APTR key = DT_OpenKey("/aliases");
+
+    *node = NULL;
+
+    if (key)
+    {
+        CONST_STRPTR path = DT_GetPropValue(DT_FindProperty(key, alias));
+
+        DT_CloseKey(key);
+
+        if (path != NULL && (*node = DT_OpenKey(path)) != NULL)
+        {
+            int address_cells = 1;
+            const ULONG *addr = GetPropValueRecursive(DT_GetParent(*node), "#address-cells", DeviceTreeBase);
+            APTR prop = DT_FindProperty(*node, "reg");
+
+            if (addr != NULL)
+                address_cells = *addr;
+
+            if (prop != NULL && address_cells >= 1 && DT_GetPropLen(prop) >= 4 * (ULONG)address_cells)
+                bus = ((const ULONG *)DT_GetPropValue(prop))[address_cells - 1];
+        }
+    }
+
+    return bus;
+}
+
+/*
+    Finds where the m68k sees the VideoCore mailbox, the system timer and the
+    power management block.
+
+    1. Emu68 may give the m68k address of the mailbox in the "mbox-reg" property
+       of a node below /emu68. It is the only source on the Pi 5 family, where
+       the "ranges" of the soc node hold a CPU address above 4 GB. The window is
+       then the one of /emu68/bcm2712-mmio that holds that address or, with an
+       Emu68 that does not list its windows, only the megabyte of the mailbox.
+
+    2. Otherwise the window is the entry of the "ranges" of the parent of the
+       mailbox node (not always called /soc) that holds the mailbox, refused when
+       its CPU address does not fit into 32 bits.
+
+    The mailbox itself is only driven from here without mailbox.resource, and
+    only when the system timer was found too: its waits need a timeout.
+*/
 void InitMailBox()
 {
-    APTR key;
     APTR DeviceTreeBase = OpenResource("devicetree.resource");
-    MailboxBase = OpenResource("mailbox.resource");
+    APTR node = NULL, wdog = NULL, key, prop;
+    ULONG mbox_bus, mbox_cpu = 0, bus;
 
-    if (MailboxBase != NULL) {
-        MailBox = NULL;
+    MailboxBase = OpenResource("mailbox.resource");
+    MailBox = NULL;
+    MailBoxTimer = NULL;
+    PMBase = NULL;
+    PeriSize = 0;
+
+    if (DeviceTreeBase == NULL)
+        return;
+
+    mbox_bus = AliasBusAddress("mailbox", &node, DeviceTreeBase);
+
+    if (node == NULL || mbox_bus == 0)
+    {
+        if (node)
+            DT_CloseKey(node);
         return;
     }
 
-    if (DeviceTreeBase)
+    /* 1. The address given by Emu68 */
+    if ((key = DT_OpenKey("/emu68")) != NULL)
     {
-        /* Get VC4 physical address of mailbox interface. Subsequently it will be translated to m68k physical address */
-        key = DT_OpenKey("/aliases");
-        if (key)
+        APTR child = NULL;
+
+        while (mbox_cpu == 0 && (child = DT_GetChild(key, child)) != NULL)
         {
-            CONST_STRPTR mbox_alias = DT_GetPropValue(DT_FindProperty(key, "mailbox"));
+            prop = DT_FindProperty(child, "mbox-reg");
+
+            if (prop != NULL && DT_GetPropLen(prop) >= 4)
+                mbox_cpu = *(const ULONG *)DT_GetPropValue(prop);
+        }
+
+        DT_CloseKey(key);
+    }
+
+    if (mbox_cpu != 0)
+    {
+        PeriCpu = mbox_cpu & 0xfff00000;
+        PeriSize = 0x00100000;
+
+        if ((key = DT_OpenKey("/emu68/bcm2712-mmio")) != NULL)
+        {
+            prop = NULL;
+
+            while ((prop = DT_GetProperty(key, prop)) != NULL)
+            {
+                const ULONG *w = DT_GetPropValue(prop); /* CPU high, CPU low, m68k, size */
+
+                if (DT_GetPropLen(prop) == 16 && mbox_cpu >= w[2] && mbox_cpu - w[2] < w[3])
+                {
+                    PeriCpu = w[2];
+                    PeriSize = w[3];
+                    break;
+                }
+            }
 
             DT_CloseKey(key);
-            
-            if (mbox_alias != NULL)
+        }
+
+        PeriBus = mbox_bus - (mbox_cpu - PeriCpu);
+    }
+    else
+    {
+        /* 2. The ranges of the soc node */
+        APTR soc = DT_GetParent(node);
+        APTR root = DT_OpenKey("/");
+
+        if (soc != NULL && root != NULL)
+        {
+            ULONG bus_cells = 1, cpu_cells = 1, size_cells = 1, entry, count, i;
+            const ULONG *v;
+
+            if ((v = DT_GetPropValue(DT_FindProperty(soc, "#address-cells"))) != NULL) bus_cells = *v;
+            if ((v = DT_GetPropValue(DT_FindProperty(soc, "#size-cells"))) != NULL) size_cells = *v;
+            if ((v = DT_GetPropValue(DT_FindProperty(root, "#address-cells"))) != NULL) cpu_cells = *v;
+
+            entry = bus_cells + cpu_cells + size_cells;
+            prop = DT_FindProperty(soc, "ranges");
+            v = prop ? DT_GetPropValue(prop) : NULL;
+            count = (v != NULL && bus_cells != 0 && cpu_cells != 0 && size_cells != 0) ? DT_GetPropLen(prop) / (4 * entry) : 0;
+
+            for (i = 0; i < count && PeriSize == 0; i++, v += entry)
             {
-                key = DT_OpenKey(mbox_alias);
+                ULONG range_bus = v[bus_cells - 1];
+                ULONG range_size = v[entry - 1];
+                BOOL fits = TRUE;
+                ULONG c;
 
-                if (key)
+                /* any non zero word above the lowest one of the CPU address is beyond 4 GB */
+                for (c = 0; c + 1 < cpu_cells; c++)
+                    if (v[bus_cells + c] != 0)
+                        fits = FALSE;
+
+                if (fits && mbox_bus >= range_bus && mbox_bus - range_bus < range_size)
                 {
-                    int size_cells = 1;
-                    int address_cells = 1;
-
-                    const ULONG * siz = GetPropValueRecursive(key, "#size_cells", DeviceTreeBase);
-                    const ULONG * addr = GetPropValueRecursive(key, "#address-cells", DeviceTreeBase);
-
-                    if (siz != NULL)
-                        size_cells = *siz;
-                    
-                    if (addr != NULL)
-                        address_cells = *addr;
-
-                    const ULONG *reg = DT_GetPropValue(DT_FindProperty(key, "reg"));
-
-                    MailBox = (APTR)reg[address_cells - 1];
-
-                    DT_CloseKey(key);
+                    PeriBus = range_bus;
+                    PeriCpu = v[bus_cells + cpu_cells - 1];
+                    PeriSize = range_size;
                 }
             }
         }
 
-        /* Open /soc key and learn about VC4 to CPU mapping. Use it to adjust the addresses obtained above */
-        key = DT_OpenKey("/soc");
-        if (key)
+        if (root)
+            DT_CloseKey(root);
+    }
+
+    if (PeriSize != 0)
+    {
+        /* The system timer: the node next to the mailbox that is compatible with
+           the BCM2835 one; without such a node, at offset 0x3000 of the megabyte
+           of the mailbox, where all those SoCs have it */
+        APTR soc = DT_GetParent(node);
+        APTR child = NULL;
+        ULONG timer = 0;
+
+        while (soc != NULL && timer == 0 && (child = DT_GetChild(soc, child)) != NULL)
         {
-            int size_cells = 1;
-            int address_cells = 1;
-            int cpu_address_cells = 1;
+            prop = DT_FindProperty(child, "reg");
 
-            const ULONG * siz = GetPropValueRecursive(key, "#size_cells", DeviceTreeBase);
-            const ULONG * addr = GetPropValueRecursive(key, "#address-cells", DeviceTreeBase);
-            const ULONG * cpu_addr = DT_GetPropValue(DT_FindProperty(DT_OpenKey("/"), "#address-cells"));
+            if (prop != NULL && DT_GetPropLen(prop) >= 4 && IsCompatible(child, "brcm,bcm2835-system-timer", DeviceTreeBase))
+                timer = PeriAddress(*(const ULONG *)DT_GetPropValue(prop));
+        }
 
-            if (siz != NULL)
-                size_cells = *siz;
-            
-            if (addr != NULL)
-                address_cells = *addr;
+        if (timer == 0)
+            timer = PeriAddress((mbox_bus & 0xfff00000) + 0x3000);
 
-            if (cpu_addr != NULL)
-                cpu_address_cells = *cpu_addr;
+        if (timer != 0)
+            MailBoxTimer = (APTR)(timer + 4);
 
-            const ULONG *reg = DT_GetPropValue(DT_FindProperty(key, "ranges"));
+        if (MailboxBase == NULL && MailBoxTimer != NULL)
+            MailBox = (APTR)PeriAddress(mbox_bus);
 
-            ULONG phys_vc4 = reg[address_cells - 1];
-            ULONG phys_cpu = reg[address_cells + cpu_address_cells - 1];
+        /* The power management block: the node /aliases/watchdog points to, when it
+           is one of those the watchdog registers of reboot_rpi_firmware() belong to */
+        bus = AliasBusAddress("watchdog", &wdog, DeviceTreeBase);
 
-            MailBox = (APTR)((ULONG)MailBox - phys_vc4 + phys_cpu);
+        if (wdog != NULL)
+        {
+            if (bus != 0 && (IsCompatible(wdog, "brcm,bcm2835-pm-wdt", DeviceTreeBase) ||
+                IsCompatible(wdog, "brcm,bcm2835-pm", DeviceTreeBase) ||
+                IsCompatible(wdog, "brcm,bcm2711-pm", DeviceTreeBase) ||
+                IsCompatible(wdog, "brcm,bcm2712-pm", DeviceTreeBase)))
+                PMBase = (APTR)PeriAddress(bus);
 
-            DT_CloseKey(key);
+            DT_CloseKey(wdog);
         }
     }
+
+    DT_CloseKey(node);
 }
 
 unsigned long long getARMCount()
@@ -1636,6 +1807,13 @@ ULONG DoRebootRPi()
         "Reboot|Cancel",
         "This will reboot your Raspberry Pi firmware, Emu68 will restart completely.\nAll pending disk operations will be flushed before rebooting."))
     {
+        if (!can_reboot_rpi_firmware())
+        {
+            MUI_Request(app, MainWindow, 0, "Reboot", "Cancel",
+                "The watchdog of this board was not found in the device tree:\nthe Raspberry Pi cannot be rebooted from here.");
+            return 0;
+        }
+
         Delay(50);
 		FlushPendingDiskWrites();
         WaitForDiskActivity();
@@ -3120,14 +3298,21 @@ int main(int wantGUI, struct WBStartup *wbmsg)
             }
             else if (result[OPT_HARDRESET])
             {
-                if (!silent)
-                    Printf("Rebooting the Raspberry Pi firmware...\n");
-
                 wantGUI = 0;
 
-                FlushPendingDiskWrites();
-                WaitForDiskActivity();
-                reboot_rpi_firmware(FALSE);
+                if (!can_reboot_rpi_firmware())
+                {
+                    Printf("The watchdog of this board was not found in the device tree: not rebooted\n");
+                }
+                else
+                {
+                    if (!silent)
+                        Printf("Rebooting the Raspberry Pi firmware...\n");
+
+                    FlushPendingDiskWrites();
+                    WaitForDiskActivity();
+                    reboot_rpi_firmware(FALSE);
+                }
             }
             else
             {

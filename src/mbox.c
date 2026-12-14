@@ -31,30 +31,44 @@
 
 extern APTR MailBox;
 extern APTR MailboxBase;
+extern APTR MailBoxTimer;
+extern APTR PMBase;
+
+/* A mailbox that does not answer must not hang the program: after this long
+   (in microseconds of the system timer) it is given up for the whole run */
+#define MBOX_TIMEOUT_US 3000000
 
 UBYTE __req[256];
 
 static inline uint32_t LE32(uint32_t x) { return __builtin_bswap32(x); }
 
-/* Full hardware reset via the BCM283x/2711 Power Management watchdog block,
-   NOT the VC4 property mailbox - confirmed against the real hardware address
-   in the devicetree (/soc/watchdog@7e100000, aliased as "watchdog", reg
-   "pm" at VC4 bus offset 0x7e100000). Emu68 maps this peripheral block at a
-   fixed window (0xF2000000 + the VC4 offset), same as Emu68Reboot's own
-   proven implementation - no devicetree walk needed at runtime */
+/* Full hardware reset via the Power Management watchdog block, NOT the VC4
+   property mailbox. The block is the node /aliases/watchdog points to in the
+   devicetree (/soc/watchdog@7e100000 on the BCM283x/2711, reg "pm"). Emu68
+   maps it at 0xF2000000 + the VC4 offset on a Pi 3 / Pi 4, but elsewhere on
+   the Pi 5 family: its m68k address is PMBase, found by InitMailBox() */
 #define PM_WDOG_MAGIC   (0x5A000000)
 #define PM_RSTC_FULLRST (0x00000020)
-#define PM_RSTC ((volatile ULONG*)(0xF2000000 + 0x0010001C))
-#define PM_RSTS ((volatile ULONG*)(0xF2000000 + 0x00100020))
-#define PM_WDOG ((volatile ULONG*)(0xF2000000 + 0x00100024))
+#define PM_RSTC ((volatile ULONG*)((ULONG)PMBase + 0x1C))
+#define PM_RSTS ((volatile ULONG*)((ULONG)PMBase + 0x20))
+#define PM_WDOG ((volatile ULONG*)((ULONG)PMBase + 0x24))
 
-/* Never returns: arms the watchdog for a near-immediate full chip reset,
-   then spins until it fires. kill_exec mirrors Emu68Reboot's KILLEXEC
+/* FALSE when the watchdog was not found: reboot_rpi_firmware() then does nothing */
+BOOL can_reboot_rpi_firmware(void)
+{
+    return PMBase != NULL;
+}
+
+/* Never returns, unless the watchdog was not found (see can_reboot_rpi_firmware()):
+   arms the watchdog for a near-immediate full chip reset, then spins until it fires. kill_exec mirrors Emu68Reboot's KILLEXEC
    option (clear the AmigaOS ExecBase pointer at 0x4 first) - unused by
    EmuControl's menu action, but kept for parity with the reference tool */
 void reboot_rpi_firmware(BOOL kill_exec)
 {
     ULONG rsts;
+
+    if (PMBase == NULL)
+        return;
 
     Disable();
 
@@ -69,11 +83,24 @@ void reboot_rpi_firmware(BOOL kill_exec)
     for (;;);
 }
 
+/* The system timer, 1 MHz, low word: for differences only */
+static inline uint32_t mbox_now(void)
+{
+    return LE32(*(volatile uint32_t *)MailBoxTimer);
+}
+
 static uint32_t mbox_recv(uint32_t channel)
 {
     volatile uint32_t *mbox_read = (uint32_t*)(MailBox);
     volatile uint32_t *mbox_status = (uint32_t*)((uintptr_t)MailBox + 0x18);
     uint32_t response, status;
+    uint32_t start;
+
+    /* not found, or given up after a timeout */
+    if (MailBox == NULL)
+        return 0;
+
+    start = mbox_now();
 
     do
     {
@@ -81,6 +108,12 @@ static uint32_t mbox_recv(uint32_t channel)
         {
             status = LE32(*mbox_status);
             asm volatile("nop");
+
+            if (mbox_now() - start > MBOX_TIMEOUT_US)
+            {
+                MailBox = NULL;
+                return 0;
+            }
         }
         while (status & MBOX_RX_EMPTY);
 
@@ -98,6 +131,13 @@ static void mbox_send(uint32_t channel, uint32_t data)
     volatile uint32_t *mbox_write = (uint32_t*)((uintptr_t)MailBox + 0x20);
     volatile uint32_t *mbox_status = (uint32_t*)((uintptr_t)MailBox + 0x18);
     uint32_t status;
+    uint32_t start;
+
+    /* not found, or given up after a timeout */
+    if (MailBox == NULL)
+        return;
+
+    start = mbox_now();
 
     data &= ~MBOX_CHANMASK;
     data |= channel & MBOX_CHANMASK;
@@ -106,6 +146,12 @@ static void mbox_send(uint32_t channel, uint32_t data)
     {
         status = LE32(*mbox_status);
         asm volatile("nop");
+
+        if (mbox_now() - start > MBOX_TIMEOUT_US)
+        {
+            MailBox = NULL;
+            return;
+        }
     }
     while (status & MBOX_TX_FULL);
 
