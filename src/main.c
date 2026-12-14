@@ -59,7 +59,8 @@ BOOL CompactModeDefault = FALSE;
 
 #define APPNAME "EmuControl"
 
-static const char version[] __attribute__((used)) = "$VER: " VERSION_STRING;
+/* VERSION_STRING already starts with "$VER: " (cmake/verstring.cmake) */
+static const char version[] __attribute__((used)) = VERSION_STRING;
 static const char stack[] __attribute__((used)) = "$STACK: 16384";
 
 Object *app;
