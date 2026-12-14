@@ -3199,12 +3199,6 @@ int main(int wantGUI, struct WBStartup *wbmsg)
 
     ReadShowToolTypes(wbmsg);
 
-    AslBase = OpenLibrary("asl.library", 0);
-    if (AslBase == NULL) {
-        CloseLibrary((struct Library *)DOSBase);
-        return -1;
-    }
-
     if (!wantGUI)
     {
         ULONG silent = 0;
@@ -3483,6 +3477,14 @@ int main(int wantGUI, struct WBStartup *wbmsg)
         }
     }
 
+    /* asl.library is only for the file requesters of the interface: the command
+       line options work without it (and so very early in the Startup-Sequence) */
+    if (wantGUI && (AslBase = OpenLibrary("asl.library", 0)) == NULL)
+    {
+        CloseLibrary((struct Library *)DOSBase);
+        return -1;
+    }
+
     if (wantGUI)
     {
         SetTaskPri(FindTask(NULL), 120);
@@ -3515,7 +3517,8 @@ int main(int wantGUI, struct WBStartup *wbmsg)
         }
     }
 
-    CloseLibrary(AslBase);
+    if (AslBase != NULL)
+        CloseLibrary(AslBase);
     CloseLibrary((struct Library *)DOSBase);
     return 0;
 }
