@@ -1223,7 +1223,7 @@ ULONG UpdaterDispatcher(REGARG(struct IClass *ic, "a0"), REGARG(Msg message, "a1
 /* Custom Area subclass drawing the About-page emu logo straight from a compiled-in
    1bpp mask (see emulogo.c) - avoids relying on datatypes.library/Dtpic, whose
    picture remapping showed the transparent silhouette as black-on-black. At its
-   current (200x200) size the plain silhouette already looks clean, so no
+   current (150x150) size the plain silhouette already looks clean, so no
    antialiasing or emboss is applied */
 ULONG EmuLogoDispatcher(REGARG(struct IClass *ic, "a0"), REGARG(Object *o, "a2"), REGARG(Msg message, "a1"))
 {
@@ -1260,7 +1260,7 @@ ULONG EmuLogoDispatcher(REGARG(struct IClass *ic, "a0"), REGARG(Object *o, "a2")
 
             for (y = 0; y < EMULOGO_HEIGHT; y++)
             {
-                const UBYTE *row = &EmuLogoMask[y * (EMULOGO_WIDTH / 8)];
+                const UBYTE *row = &EmuLogoMask[y * EMULOGO_ROWBYTES];
 
                 for (x = 0; x < EMULOGO_WIDTH; x++)
                 {
@@ -1861,15 +1861,14 @@ static CONST_STRPTR RegisterTitles[] = { "Status", "JIT", "Debug", "System", "Ab
 
 /* Fixed-width label for the Status page: forces every row's label column to the
    same width (the widest label, "Effectiveness:"), since each stat block is now
-   its own GroupFrame/ColGroup and can no longer share column sizing with the others */
-/* Reference sample is padded with trailing spaces to add ~25px of breathing
-   room over the bare "Effectiveness" text width (no exact pixel API for a
-   proportional Button-font label, so this is an approximation) */
+   its own GroupFrame/ColGroup and can no longer share column sizing with the others.
+   The width is the one of the CPU frame (cpuLabelWidth, see CPULabel below): a
+   padded FixWidthTxt sample gave another width, and the columns did not line up */
 #define StatusLabel(text) TextObject, \
     MUIA_Font, MUIV_Font_Button, \
     MUIA_Text_Contents, (ULONG)(text), \
     MUIA_Text_PreParse, (ULONG)MUIX_R, \
-    MUIA_FixWidthTxt, (ULONG)"Effectiveness    ", \
+    MUIA_FixWidth, cpuLabelWidth, \
     End
 
 /* CPU frame label: fixed width computed once in MUIMain() via TextLength()
@@ -2108,11 +2107,12 @@ static void GetSystemPageInfo(struct SystemPageInfo *info)
         "3 Model B", "Zero", "Compute Module 3", "Unknown",
         "Zero W", "3 Model B Plus", "3 Model A Plus", "Unknown",
         "Compute Module 3 Plus", "4 Model B", "Zero 2 W", "400",
-        "Compute Module 4", "Unknown",
+        "Compute Module 4", "Compute Module 4S", "Unknown", "5 Model B",
+        "Compute Module 5", "500", "Compute Module 5 Lite", "Compute Module 0",
     };
     static const char *chipsetName[] = {
         "BCM2835 (VC4)", "BCM2836 (VC4)", "BCM2837 (VC4)",
-        "BCM2711 (VC6)", "BCM???? (VC6)", "Unknown",
+        "BCM2711 (VC6)", "BCM2712 (VC7)", "Unknown",
     };
     static const char *manufacturerName[] = {
         "Sony UK", "Egoman", "Embest", "Sony Japan", "Embest", "Stadium", "Unknown",
@@ -2137,7 +2137,7 @@ static void GetSystemPageInfo(struct SystemPageInfo *info)
     _sprintf(info->revision, "%lx (id: %ld)", rev & 0x00ffffff, type);
 
     _sprintf(info->model, "Raspberry Pi %s Rev 1.%ld",
-        type < 22 ? boardType[type] : boardType[21], revision);
+        type < sizeof(boardType) / sizeof(boardType[0]) ? boardType[type] : "Unknown", revision);
 
     _sprintf(info->chipset, "%s", processor < 6 ? chipsetName[processor] : chipsetName[5]);
 
@@ -2181,7 +2181,8 @@ static void GetSystemPageInfo(struct SystemPageInfo *info)
         (lo >> 24) & 0xff, (lo >> 16) & 0xff);
 
     _sprintf(info->turbo, "%s", get_turbo_mode() == 0 ? "Disabled" : "Enabled");
-    _sprintf(info->overVoltage, "%s", overVoltage ? "Enabled" : "Disabled");
+    /* Bit 31 of the revision code is "overvoltage NOT allowed": 0 allows it */
+    _sprintf(info->overVoltage, "%s", overVoltage ? "Not allowed" : "Allowed");
 }
 
 void MUIMain()
@@ -2195,20 +2196,21 @@ void MUIMain()
     static char emu68VersionLine[64];
     static char aboutBody[256];
     static struct SystemPageInfo sysInfo;
-    LONG cpuLabelWidth = 100; /* fallback if LockPubScreen fails */
+    LONG cpuLabelWidth = 108; /* fallback if LockPubScreen fails */
 
-    /* CPU frame labels need a fixed width (see CPULabel below) so they line up
-       in a single ColGroup, but MUIA_FixWidth can only be set at creation time,
-       before any window (and its RastPort) exists - measure against the
-       current public screen's font instead of guessing/padding a width by
-       hand. "Effectiveness:" is the longest of the four labels */
+    /* The labels of the Status page (CPULabel and StatusLabel) need one fixed
+       width so they line up from one frame to the next, but MUIA_FixWidth can
+       only be set at creation time, before any window (and its RastPort)
+       exists - measure against the current public screen's font instead of
+       guessing/padding a width by hand. "Effectiveness:" is the longest of the
+       labels; the margin leaves room for a Button font wider than that one */
     {
         struct Screen *pubscreen = LockPubScreen(NULL);
 
         if (pubscreen)
         {
             cpuLabelWidth = TextLength(&pubscreen->RastPort, "Effectiveness:",
-                sizeof("Effectiveness:") - 1) + 8;
+                sizeof("Effectiveness:") - 1) + 16;
 
             UnlockPubScreen(NULL, pubscreen);
         }
@@ -2555,6 +2557,7 @@ void MUIMain()
                                     Child, ScrollgroupObject,
                                         MUIA_Scrollgroup_FreeHoriz, FALSE,
                                         MUIA_Scrollgroup_Contents, ColGroupV(2),
+                                        MUIA_InnerRight, 4, /* keeps the value fields off the scroller */
                                         Child, InfoLabel("Variant:"),
                                         Child, InfoValue(sysInfo.variant),
                                         Child, InfoLabel("Model:"),
@@ -2874,7 +2877,7 @@ void GUIMain()
     }
 }
 
-#define RDA_TEMPLATE "LOAD/K,ICNT=InstructionCount/K/N,IRNG=InliningRange/K/N,LCNT=LoopCount/K/N,CACHE/S,NOCACHE/S,SC=SlowdownCHIP/S,NSC=NoSlowdownCHIP/S,SCS=SlowCHIPSpacing/K/N,DBF=SlowdownDBF/S,NDBF=NoSlowdownDBF/S,SF=SoftFlush/S,SFL=SoftFlushLimit/K/N,CCRD=CCRScanDepth/K/N,BW=BlitWait/S,NBW=NoBlitWait/S,GUI/S,S=Silent/S,DEF=LoadDefaults/S,PREVIEW/S,HardReset/S"
+#define RDA_TEMPLATE "LOAD/K,ICNT=InstructionCount/K/N,IRNG=InliningRange/K/N,LCNT=LoopCount/K/N,CACHE/S,NOCACHE/S,SC=SlowdownCHIP/S,NSC=NoSlowdownCHIP/S,SCS=SlowCHIPSpacing/K/N,DBF=SlowdownDBF/S,NDBF=NoSlowdownDBF/S,SF=SoftFlush/S,SFL=SoftFlushLimit/K/N,CCRD=CCRScanDepth/K/N,BW=BlitWait/S,NBW=NoBlitWait/S,GUI/S,S=Silent/S,DEF=LoadDefaults/S,PREVIEW/S,HardReset/S,VBR=MoveVBR/S"
 
 enum {
     OPT_PRESET_LOAD,
@@ -2898,6 +2901,7 @@ enum {
     OPT_DEFAULTS,
     OPT_PREVIEW,
     OPT_HARDRESET,
+    OPT_MOVE_VBR,
     OPT_COUNT
 };
 
@@ -2944,6 +2948,63 @@ void ReadShowToolTypes(struct WBStartup *wbmsg)
         CloseLibrary(IconBase);
         IconBase = NULL;
     }
+}
+
+/* Size of the exception vector table of the 68k: 256 vectors */
+#define VBR_TABLE_SIZE (256 * sizeof(ULONG))
+
+/* Moves the exception vector table of the 68k from address 0, in CHIP memory,
+   to FAST memory: the table is copied to a new block, then the VBR is pointed
+   at it, with the interrupts disabled in between. Every exception and
+   interrupt then fetches its vector from FAST memory instead of going to the
+   slow CHIP memory of the Amiga.
+
+   Returns the VBR after the call and sets *moved when this call moved it.
+   A VBR that is not 0 was moved already (by Emu68 or by an earlier call): it
+   is left alone. 0 is returned when the table could not be moved (no FAST
+   memory). The block is never freed: the table lives there until the reset,
+   which puts the VBR back to 0 */
+static ULONG MoveVBR(BOOL *moved)
+{
+    ULONG vbr = 0;
+    ULONG *table;
+    APTR ssp;
+
+    *moved = FALSE;
+
+    ssp = SuperState();
+    asm volatile("movec %%vbr, %0":"=r"(vbr));
+    if (ssp)
+        UserState(ssp);
+
+    if (vbr != 0)
+        return vbr;
+
+    table = AllocMem(VBR_TABLE_SIZE, MEMF_FAST | MEMF_PUBLIC);
+    if (table == NULL)
+        return 0;
+
+    Disable();
+
+    {
+        /* the source is where the VBR points, read above: address 0 */
+        volatile ULONG *vectors = (volatile ULONG *)vbr;
+        ULONG i;
+
+        for (i = 0; i < VBR_TABLE_SIZE / sizeof(ULONG); i++)
+            table[i] = vectors[i];
+    }
+
+    ssp = SuperState();
+    asm volatile("movec %0, %%vbr"::"r"(table));
+    if (ssp)
+        UserState(ssp);
+
+    Enable();
+
+    *moved = TRUE;
+
+    return (ULONG)table;
 }
 
 int main(int wantGUI, struct WBStartup *wbmsg)
@@ -3215,6 +3276,20 @@ int main(int wantGUI, struct WBStartup *wbmsg)
                     setBLIT_WAIT(0);
                     if (ssp)
                         UserState(ssp);
+                }
+
+                if (result[OPT_MOVE_VBR]) {
+                    BOOL moved;
+                    ULONG vbr = MoveVBR(&moved);
+
+                    if (!silent) {
+                        if (moved)
+                            Printf("- Moving the VBR to FAST memory at 0x%08lx\n", vbr);
+                        else if (vbr != 0)
+                            Printf("- The VBR is already at 0x%08lx: not moved\n", vbr);
+                        else
+                            Printf("- No FAST memory for the VBR: not moved\n");
+                    }
                 }
             }
 
