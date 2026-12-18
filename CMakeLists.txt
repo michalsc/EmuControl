@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14.0)
-project(EmuControl VERSION 1.5.0)
+project(EmuControl VERSION 1.6.0)
 
 include(cmake/verstring.cmake)
 get_verstring(VERSTRING)

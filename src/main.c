@@ -44,7 +44,7 @@ APTR                    MailBox;
 static const char version[] __attribute__((used)) = "$VER: " VERSION_STRING;
 
 Object *app;
-Object *MainWindow, *INSNDepth, *InlineRange, *LoopCount, *SoftFlush, *CacheFlush, *FastCache, *SlowCHIP, *SlowDBF, *BlitWait;
+Object *MainWindow, *INSNDepth, *InlineRange, *LoopCount, *SoftFlush, *CacheFlush, *FastCache, *SlowCHIP, *SlowDBF, *BlitWait, *Interpreter;
 Object *MainArea, *MIPS_M68k, *MIPS_ARM, *JITUsage, *Effectiveness, *CacheMiss, *SoftThresh;
 Object *JITCount, *EnableDebug, *EnableDisasm, *DebugMin, *DebugMax, *CoreTemp, *CoreVolt, *CCRDepth;
 Object *MenuOpen, *MenuSaveAs, *MenuQuit, *MenuDefaults;
@@ -418,16 +418,57 @@ static inline void setSOFT_FLUSH(ULONG value)
     asm volatile("movec %0, #0xeb"::"r"(reg));
 }
 
-static inline void setCACHE_IE(ULONG value)
+/*
+    Bit 1 of the JIT control register (MOVEC 0xEB): with the instruction cache off (CACR IE = 0) Emu68 runs
+    the code in its interpreter instead of the JIT with checksummed translations. With IE = 1 the bit
+    changes nothing. A CACR write executed by the interpreter sets CACR but does not run the JIT's CACR
+    change handling (check_cacr: freeing translations, its saved copy of CACR), so CACR is written from
+    the JIT: the CLI handles INTERP/NOINTERP before CACHE/NOCACHE, and setCACHE_IE() itself leaves the
+    interpreter for the write (a 0xEB write ends the running loop and Emu68 selects the loop again).
+    Switching the interpreter off also invalidates all translations, as code may have changed while it
+    was interpreted.
+*/
+static inline void setINTERPRETER(ULONG value)
 {
     ULONG reg;
+
+    asm volatile("movec #0xeb, %0":"=r"(reg));
+    if (value)
+        reg |= 2;
+    else
+        reg &= ~2;
+    asm volatile("movec %0, #0xeb"::"r"(reg));
+    if (!value)
+        asm volatile("cinva ic":::"memory");
+}
+
+static inline void setCACHE_IE(ULONG value)
+{
+    ULONG reg, jit;
     
     asm volatile("movec CACR, %0":"=r"(reg));
+    asm volatile("movec #0xeb, %0":"=r"(jit));
+
+    /*
+        Enabling the cache while the interpreter runs (bit 1 set, IE = 0): clear bit 1 first, so this
+        code continues in the JIT (with checksums) and the CACR write below runs there, then set bit 1
+        again (with IE = 1 it changes nothing until the cache is switched off again).
+    */
+    int leave_interpreter = value && (jit & 2) && !(reg & 0x8000);
+    if (leave_interpreter)
+    {
+        ULONG tmp = jit & ~2;
+        asm volatile("movec %0, #0xeb"::"r"(tmp));
+    }
+
     if (value)
         reg |= 0x8000;
     else
         reg &= ~0x8000;
     asm volatile("movec %0, CACR"::"r"(reg));
+
+    if (leave_interpreter)
+        asm volatile("movec %0, #0xeb"::"r"(jit));
 }
 
 static inline ULONG getJITCount()
@@ -1015,6 +1056,9 @@ ULONG DoSavePreset()
             if (tmp) p.pr_JITFlags |= JITF_BLIT_WAIT;
             get(FastCache, MUIA_Selected, &tmp);
             if (tmp) p.pr_JITFlags |= JITF_FAST_CACHE;
+            p.pr_JITFlags |= JITF_INTERP_VALID;
+            get(Interpreter, MUIA_Selected, &tmp);
+            if (tmp) p.pr_JITFlags |= JITF_INTERPRETER;
             get(SoftFlush, MUIA_Selected, &tmp);
             if (tmp) p.pr_JITFlags |= JITF_SOFT_FLUSH;
             get(CCRDepth, MUIA_Numeric_Value, &tmp);
@@ -1077,6 +1121,14 @@ ULONG DoLoadPreset()
                     set(EnableDisasm, MUIA_Selected, TRUE);
                 else
                     set(EnableDisasm, MUIA_Selected, FALSE);
+
+                if (p.pr_JITFlags & JITF_INTERP_VALID)
+                {
+                    if (p.pr_JITFlags & JITF_INTERPRETER)
+                        set(Interpreter, MUIA_Selected, TRUE);
+                    else
+                        set(Interpreter, MUIA_Selected, FALSE);
+                }
 
                 if (p.pr_JITFlags & JITF_FAST_CACHE)
                     set(FastCache, MUIA_Selected, TRUE);
@@ -1231,6 +1283,22 @@ ULONG ChangeSoftThresh()
     APTR ssp = SuperState();
 
     setSOFT_THRESH(value);
+
+    if (ssp)
+        UserState(ssp);
+    
+    return 0;
+}
+
+ULONG ChangeInterpreter()
+{
+    ULONG value;
+
+    get(Interpreter, MUIA_Selected, &value);
+
+    APTR ssp = SuperState();
+
+    setINTERPRETER(value);
 
     if (ssp)
         UserState(ssp);
@@ -1482,6 +1550,10 @@ struct Hook hook_SoftThresh = {
     .h_Entry = ChangeSoftThresh
 };
 
+struct Hook hook_Interpreter = {
+    .h_Entry = ChangeInterpreter
+};
+
 struct Hook hook_FastCache = {
     .h_Entry = ChangeFastCache
 };
@@ -1609,6 +1681,7 @@ void MUIMain()
                                         Child, SlowCHIP = MUI_MakeObject(MUIO_Button, "Slow CHIP"),
                                         Child, SlowDBF = MUI_MakeObject(MUIO_Button, "Slow DBF"),
                                         Child, BlitWait = MUI_MakeObject(MUIO_Button, "Blit wait"),
+                                        Child, Interpreter = MUI_MakeObject(MUIO_Button, "Interpreter"),
                                         Child, CacheFlush = MUI_MakeObject(MUIO_Button, "Flush JIT cache"),
                                     End,
                                 End,
@@ -1755,6 +1828,7 @@ void MUIMain()
             set(SlowCHIP, MUIA_InputMode, MUIV_InputMode_Toggle);
             set(SlowDBF, MUIA_InputMode, MUIV_InputMode_Toggle);
             set(BlitWait, MUIA_InputMode, MUIV_InputMode_Toggle);
+            set(Interpreter, MUIA_InputMode, MUIV_InputMode_Toggle);
             set(EnableDebug, MUIA_InputMode, MUIV_InputMode_Toggle);
             set(EnableDisasm, MUIA_InputMode, MUIV_InputMode_Toggle);
 
@@ -1811,6 +1885,9 @@ void MUIMain()
 
                 if (tmp & 1)
                     set(SoftFlush, MUIA_Selected, TRUE);
+
+                if (tmp & 2)
+                    set(Interpreter, MUIA_Selected, TRUE);
                 
                 if (cacr & 0x8000)
                     set(FastCache, MUIA_Selected, TRUE);
@@ -1827,6 +1904,8 @@ void MUIMain()
                     (ULONG)app, 2, MUIM_CallHook, &hook_SoftFlush);
                 DoMethod(FastCache, MUIM_Notify, MUIA_Selected, MUIV_EveryTime,
                     (ULONG)app, 2, MUIM_CallHook, &hook_FastCache);
+                DoMethod(Interpreter, MUIM_Notify, MUIA_Selected, MUIV_EveryTime,
+                    (ULONG)app, 2, MUIM_CallHook, &hook_Interpreter);
                 DoMethod(EnableDebug, MUIM_Notify, MUIA_Selected, MUIV_EveryTime,
                     (ULONG)app, 2, MUIM_CallHook, &hook_EnableDebug);
                 DoMethod(EnableDisasm, MUIM_Notify, MUIA_Selected, MUIV_EveryTime,
@@ -1916,7 +1995,7 @@ void GUIMain()
     }
 }
 
-#define RDA_TEMPLATE "LOAD/K,ICNT=InstructionCount/K/N,IRNG=InliningRange/K/N,LCNT=LoopCount/K/N,CACHE/S,NOCACHE/S,SC=SlowdownCHIP/S,NSC=NoSlowdownCHIP/S,SCS=SlowCHIPSpacing/K/N,DBF=SlowdownDBF/S,NDBF=NoSlowdownDBF/S,SF=SoftFlush/S,SFL=SoftFlushLimit/K/N,CCRD=CCRScanDepth/K/N,BW=BlitWait/S,NBW=NoBlitWait/S,GUI/S,S=Silent/S,DEF=LoadDefaults/S,PREVIEW/S"
+#define RDA_TEMPLATE "LOAD/K,ICNT=InstructionCount/K/N,IRNG=InliningRange/K/N,LCNT=LoopCount/K/N,CACHE/S,NOCACHE/S,SC=SlowdownCHIP/S,NSC=NoSlowdownCHIP/S,SCS=SlowCHIPSpacing/K/N,DBF=SlowdownDBF/S,NDBF=NoSlowdownDBF/S,SF=SoftFlush/S,SFL=SoftFlushLimit/K/N,CCRD=CCRScanDepth/K/N,BW=BlitWait/S,NBW=NoBlitWait/S,GUI/S,S=Silent/S,DEF=LoadDefaults/S,PREVIEW/S,INTERP=Interpreter/S,NOINTERP=NoInterpreter/S"
 
 enum {
     OPT_PRESET_LOAD,
@@ -1939,6 +2018,8 @@ enum {
     OPT_SILENT,
     OPT_DEFAULTS,
     OPT_PREVIEW,
+    OPT_INTERP,
+    OPT_NO_INTERP,
     OPT_COUNT
 };
 
@@ -2016,6 +2097,8 @@ int main(int wantGUI)
                         setSLOWDOWN_CHIP(p->pr_JITFlags & JITF_SLOW_CHIP);
                         setSLOWDOWN_DBF(p->pr_JITFlags & JITF_SLOW_DBF);
                         setSOFT_FLUSH(p->pr_JITFlags & JITF_SOFT_FLUSH);
+                        if (p->pr_JITFlags & JITF_INTERP_VALID)
+                            setINTERPRETER(p->pr_JITFlags & JITF_INTERPRETER);
                         setCACHE_IE(p->pr_JITFlags & JITF_FAST_CACHE);
                         setSLOW_CHIP_SPACING(p->pr_SlowChipSpacing);
                         setBLIT_WAIT(p->pr_JITFlags & JITF_BLIT_WAIT);
@@ -2102,6 +2185,27 @@ int main(int wantGUI)
 
                     APTR ssp = SuperState();
                     setINLINE_RANGE(irng);
+                    if (ssp)
+                        UserState(ssp);
+                }
+
+                /* Interpreter before the cache options, see setINTERPRETER() */
+                if (result[OPT_INTERP] && !result[OPT_NO_INTERP]) {
+                    if (!silent)
+                        Printf("- Enabling interpreter (used while the cache is off)\n");
+
+                    APTR ssp = SuperState();
+                    setINTERPRETER(1);
+                    if (ssp)
+                        UserState(ssp);
+                }
+
+                if (result[OPT_NO_INTERP]) {
+                    if (!silent)
+                        Printf("- Disabling interpreter\n");
+
+                    APTR ssp = SuperState();
+                    setINTERPRETER(0);
                     if (ssp)
                         UserState(ssp);
                 }
