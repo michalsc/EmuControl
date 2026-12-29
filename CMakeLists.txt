@@ -16,6 +16,7 @@ add_executable(EmuControl
     src/startup.c
     src/main.c
     src/mbox.c
+    src/ppc.c
     src/presets.c
     src/emulogo.c
 )

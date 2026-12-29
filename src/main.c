@@ -35,6 +35,7 @@
 #include "mbox.h"
 #include "presets.h"
 #include "emulogo.h"
+#include "ppc.h"
 
 struct ExecBase *       SysBase;
 struct IntuitionBase *  IntuitionBase;
@@ -67,57 +68,79 @@ Object *app;
 Object *MainWindow, *INSNDepth, *InlineRange, *LoopCount, *SoftFlush, *CacheFlush, *FastCache, *SlowCHIP, *SlowDBF, *BlitWait;
 Object *TabGroup, *MIPS_M68k, *MIPS_PPC, *MIPS_ARM, *JITUsage, *Effectiveness, *CacheMiss, *SoftThresh, *ClockRate;
 Object *Label68k, *LabelPPC, *LabelARM, *LabelEff, *CPUGroup;
+/* How busy each processor is, from the idle time Emu68 counts. The 68K row is
+   there when Emu68 counts it, the two PPC rows when powerpc.library is */
+Object *Load_M68k, *Load_PPC, *Label68kLoad, *LabelPPCLoad;
+BOOL HasIdle, HasPPC;
 Object *MainContentGroup, *StatusPageGroup, *CPUFrame, *RPiFrame, *CacheFrame, *StatusSpacer;
 Object *JITCount, *EnableDebug, *EnableDisasm, *DebugMin, *DebugMax, *CoreTemp, *CoreVolt, *CCRDepth;
+/* The 5 V supply (PMIC of the Pi 5 family): the row exists when the firmware
+   answers at start, its text shows the value and the lowest one seen */
+Object *SupplyVolt;
+BOOL HasSupply;
+
+/* The lowest and the highest value seen since the program started, shown
+   beside the live one of the Temperature, Voltage and Supply gauges */
+struct Range {
+    ULONG min, max;
+};
+
+static struct Range TempRange, VoltRange, SupplyRange;
+static char TempText[48] = " ", VoltText[48] = " ", SupplyText[48] = " ";
+
+/* The throttle flags of the firmware, last row of the System page */
+Object *ThrottleValue;
+static char ThrottleText[96] = "unavailable";
+
+static void AppendFlag(char *buf, const char *name)
+{
+    char *p = buf;
+    const char *n = name;
+
+    while (*p) p++;
+    if (p != buf) { *p++ = ','; *p++ = ' '; }
+    while (*n) *p++ = *n++;
+    *p = 0;
+}
+
+static void FlagNames(char *buf, ULONG bits)
+{
+    buf[0] = 0;
+    if (bits & 1) AppendFlag(buf, "undervoltage");
+    if (bits & 2) AppendFlag(buf, "capped");
+    if (bits & 4) AppendFlag(buf, "throttled");
+    if (bits & 8) AppendFlag(buf, "temp limit");
+    if (buf[0] == 0) AppendFlag(buf, "none");
+}
+
+void _sprintf(char *buf, const char * restrict format, ...);
+
+/* Supply text from the range: "4.81 V   (min: 4.80 V, max: 4.83 V)" */
+static void FormatSupply(ULONG mv)
+{
+    _sprintf(SupplyText, "%ld.%02ld V   (min: %ld.%02ld, max: %ld.%02ld)",
+        mv / 1000, (mv % 1000) / 10,
+        SupplyRange.min / 1000, (SupplyRange.min % 1000) / 10,
+        SupplyRange.max / 1000, (SupplyRange.max % 1000) / 10);
+}
+
+static void UpdateRange(struct Range *r, ULONG value)
+{
+    if (r->min == 0 || value < r->min)
+        r->min = value;
+
+    if (value > r->max)
+        r->max = value;
+}
 Object *MenuOpen, *MenuSaveAs, *MenuQuit, *MenuDefaults;
 Object *MenuIconify, *MenuSaveWinPos, *MenuMUISettings, *MenuAbout, *MenuAboutMUI, *MenuReboot;
 Object *MenuShow68k, *MenuShowPPC, *MenuShowARM, *MenuShowEff, *MenuCompactMode;
-
-/*
-    Some properties, like e.g. #size-cells, are not always available in a key, but in that case the properties
-    should be searched for in the parent. The process repeats recursively until either root key is found
-    or the property is found, whichever occurs first
-*/
-CONST_APTR GetPropValueRecursive(APTR key, CONST_STRPTR property, APTR DeviceTreeBase)
-{
-    do {
-        /* Find the property first */
-        APTR prop = DT_FindProperty(key, property);
-
-        if (prop)
-        {
-            /* If property is found, get its value and exit */
-            return DT_GetPropValue(prop);
-        }
-        
-        /* Property was not found, go to the parent and repeat */
-        key = DT_GetParent(key);
-    } while (key);
-
-    return NULL;
-}
 
 /* m68k address of the low word of the system timer (1 MHz), which the timeouts
    of the mailbox are counted with, and of the power management block, which
    holds the watchdog used to reboot the Raspberry Pi. NULL when not found */
 APTR MailBoxTimer;
 APTR PMBase;
-
-/* The window of the SoC peripherals that holds the mailbox: its address on
-   the VideoCore bus, where the m68k sees it, and its size. Where Emu68 maps
-   it depends on the board and on the build of Emu68 (0xf2000000 on a Pi 3 or
-   a Pi 4), so nothing is assumed: it comes from the device tree */
-static ULONG PeriBus, PeriCpu, PeriSize;
-
-/* m68k address of a peripheral given by its address on the VideoCore bus,
-   0 when it is not in the window of the mailbox */
-static ULONG PeriAddress(ULONG bus)
-{
-    if (PeriSize != 0 && bus >= PeriBus && bus - PeriBus < PeriSize)
-        return PeriCpu + (bus - PeriBus);
-
-    return 0;
-}
 
 /* TRUE when "name" is one of the strings of the "compatible" property of the key */
 static BOOL IsCompatible(APTR key, CONST_STRPTR name, APTR DeviceTreeBase)
@@ -144,209 +167,289 @@ static BOOL IsCompatible(APTR key, CONST_STRPTR name, APTR DeviceTreeBase)
     return FALSE;
 }
 
-/* VideoCore bus address of the node an alias points to (the first address of
-   its "reg"), 0 when there is none. *node gets the key, to be closed by the caller */
-static ULONG AliasBusAddress(CONST_STRPTR alias, APTR *node, APTR DeviceTreeBase)
+/* The key an alias, or a label of /__symbols__, points to; NULL when there is
+   none. To be closed by the caller */
+static APTR OpenAlias(CONST_STRPTR list, CONST_STRPTR name, APTR DeviceTreeBase)
 {
-    ULONG bus = 0;
-    APTR key = DT_OpenKey("/aliases");
+    APTR node = NULL;
+    APTR key = DT_OpenKey(list);
 
-    *node = NULL;
-
-    if (key)
+    if (key != NULL)
     {
-        CONST_STRPTR path = DT_GetPropValue(DT_FindProperty(key, alias));
+        APTR prop = DT_FindProperty(key, name);
+        CONST_STRPTR path = prop ? DT_GetPropValue(prop) : NULL;
+
+        if (path != NULL)
+            node = DT_OpenKey(path);
 
         DT_CloseKey(key);
-
-        if (path != NULL && (*node = DT_OpenKey(path)) != NULL)
-        {
-            int address_cells = 1;
-            const ULONG *addr = GetPropValueRecursive(DT_GetParent(*node), "#address-cells", DeviceTreeBase);
-            APTR prop = DT_FindProperty(*node, "reg");
-
-            if (addr != NULL)
-                address_cells = *addr;
-
-            if (prop != NULL && address_cells >= 1 && DT_GetPropLen(prop) >= 4 * (ULONG)address_cells)
-                bus = ((const ULONG *)DT_GetPropValue(prop))[address_cells - 1];
-        }
     }
 
-    return bus;
+    return node;
+}
+
+/* The value of a property of one cell, "preset" when the key has no such one */
+static ULONG CellProperty(APTR key, CONST_STRPTR name, ULONG preset, APTR DeviceTreeBase)
+{
+    APTR prop = key ? DT_FindProperty(key, name) : NULL;
+
+    if (prop != NULL && DT_GetPropLen(prop) >= 4)
+        return *(const ULONG *)DT_GetPropValue(prop);
+
+    return preset;
 }
 
 /*
-    Finds where the m68k sees the VideoCore mailbox, the system timer and the
-    power management block.
+    Where the m68k sees a peripheral, 0 when that is not known: the first
+    address of the "reg" of its node, taken through the "ranges" of the bus
+    the node is on (/soc on a Pi 3 or a Pi 4, /soc@107c000000 on the Pi 5
+    family). Emu68 writes into those ranges where it maps the peripherals
+    (0xf2000000 on a Pi 3 or a Pi 4, several windows on the Pi 5 family), so
+    no address is assumed here.
 
-    1. Emu68 may give the m68k address of the mailbox in the "mbox-reg" property
-       of a node below /emu68. It is the only source on the Pi 5 family, where
-       the "ranges" of the soc node hold a CPU address above 4 GB. The window is
-       then the one of /emu68/bcm2712-mmio that holds that address or, with an
-       Emu68 that does not list its windows, only the megabyte of the mailbox.
+    An Emu68 that leaves the CPU address of the Pi 5 family in the ranges, above
+    4 GB, lists its windows in /emu68/bcm2712-mmio: CPU address (two cells),
+    m68k address and size.
+*/
+static ULONG NodeAddress(APTR node, APTR DeviceTreeBase)
+{
+    APTR bus = DT_GetParent(node);
+    APTR top = bus ? DT_GetParent(bus) : NULL;
+    APTR prop, key;
+    const ULONG *v;
+    ULONG bus_cells, cpu_cells, size_cells, entry, count, i;
+    ULONG address, high = 0, low = 0;
+    BOOL found = FALSE;
 
-    2. Otherwise the window is the entry of the "ranges" of the parent of the
-       mailbox node (not always called /soc) that holds the mailbox, refused when
-       its CPU address does not fit into 32 bits.
+    if (top == NULL)
+        return 0;
 
-    The mailbox itself is only driven from here without mailbox.resource, and
-    only when the system timer was found too: its waits need a timeout.
+    bus_cells = CellProperty(bus, "#address-cells", 1, DeviceTreeBase);
+    size_cells = CellProperty(bus, "#size-cells", 1, DeviceTreeBase);
+    cpu_cells = CellProperty(top, "#address-cells", 1, DeviceTreeBase);
+
+    if (bus_cells == 0 || cpu_cells == 0 || size_cells == 0)
+        return 0;
+
+    prop = DT_FindProperty(node, "reg");
+
+    if (prop == NULL || DT_GetPropLen(prop) < 4 * bus_cells)
+        return 0;
+
+    v = DT_GetPropValue(prop);
+
+    /* any non zero cell above the lowest one is an address beyond 4 GB */
+    for (i = 0; i + 1 < bus_cells; i++)
+        if (v[i] != 0)
+            return 0;
+
+    address = v[bus_cells - 1];
+
+    prop = DT_FindProperty(bus, "ranges");
+
+    if (prop == NULL)
+        return 0;
+
+    entry = bus_cells + cpu_cells + size_cells;
+    count = DT_GetPropLen(prop) / (4 * entry);
+    v = DT_GetPropValue(prop);
+
+    for (i = 0; i < count && !found; i++, v += entry)
+    {
+        ULONG range_bus = v[bus_cells - 1];
+        ULONG range_size = v[entry - 1];
+
+        if (address >= range_bus && address - range_bus < range_size)
+        {
+            ULONG c;
+
+            found = TRUE;
+            low = v[bus_cells + cpu_cells - 1] + (address - range_bus);
+
+            if (cpu_cells > 1)
+                high = v[bus_cells + cpu_cells - 2];
+
+            for (c = 0; c + 2 < cpu_cells; c++)
+                if (v[bus_cells + c] != 0)
+                    return 0;
+        }
+    }
+
+    if (!found)
+        return 0;
+
+    if (high == 0)
+        return low;
+
+    address = 0;
+
+    if ((key = DT_OpenKey("/emu68/bcm2712-mmio")) != NULL)
+    {
+        prop = NULL;
+
+        while (address == 0 && (prop = DT_GetProperty(key, prop)) != NULL)
+        {
+            const ULONG *w = DT_GetPropValue(prop); /* CPU high, CPU low, m68k, size */
+
+            if (DT_GetPropLen(prop) == 16 && w[0] == high && low >= w[1] && low - w[1] < w[3])
+                address = w[2] + (low - w[1]);
+        }
+
+        DT_CloseKey(key);
+    }
+
+    return address;
+}
+
+/* An m68k address Emu68 gives in a property of one of the nodes below /emu68
+   (the first cell of the property), 0 when no node has it */
+static ULONG Emu68Address(CONST_STRPTR name, APTR DeviceTreeBase)
+{
+    ULONG address = 0;
+    APTR key = DT_OpenKey("/emu68");
+
+    if (key != NULL)
+    {
+        APTR child = NULL;
+
+        while (address == 0 && (child = DT_GetChild(key, child)) != NULL)
+            address = CellProperty(child, name, 0, DeviceTreeBase);
+
+        DT_CloseKey(key);
+    }
+
+    return address;
+}
+
+/* m68k address of the VideoCore mailbox, as mailbox.resource finds it: the
+   "mbox-reg" property Emu68 gives on the Pi 5 family ("mailbox" in its first
+   kernels for that family), then the node /aliases/mailbox points to. 0 when
+   not found */
+static ULONG FindMailBox(APTR DeviceTreeBase)
+{
+    ULONG address = Emu68Address("mbox-reg", DeviceTreeBase);
+    APTR node;
+
+    if (address == 0)
+        address = Emu68Address("mailbox", DeviceTreeBase);
+
+    if (address == 0 && (node = OpenAlias("/aliases", "mailbox", DeviceTreeBase)) != NULL)
+    {
+        address = NodeAddress(node, DeviceTreeBase);
+        DT_CloseKey(node);
+    }
+
+    return address;
+}
+
+/* m68k address of the system timer: the node the label system_timer points
+   to, then the "systimer" property Emu68 gives beside "mailbox"; without
+   them, offset 0x3000 of the megabyte of the mailbox, where all those SoCs
+   have it. 0 when not found */
+static ULONG FindSystemTimer(ULONG mailbox, APTR DeviceTreeBase)
+{
+    ULONG address = 0;
+    APTR node = OpenAlias("/__symbols__", "system_timer", DeviceTreeBase);
+
+    if (node != NULL)
+    {
+        if (IsCompatible(node, "brcm,bcm2835-system-timer", DeviceTreeBase))
+            address = NodeAddress(node, DeviceTreeBase);
+
+        DT_CloseKey(node);
+    }
+
+    if (address == 0)
+        address = Emu68Address("systimer", DeviceTreeBase);
+
+    if (address == 0 && mailbox != 0)
+        address = (mailbox & 0xfff00000) + 0x3000;
+
+    return address;
+}
+
+/* m68k address of the power management block: the node /aliases/watchdog
+   points to, when it is one of those the watchdog registers of
+   reboot_rpi_firmware() belong to. 0 when not found */
+static ULONG FindWatchdog(APTR DeviceTreeBase)
+{
+    ULONG address = 0;
+    APTR node = OpenAlias("/aliases", "watchdog", DeviceTreeBase);
+
+    if (node != NULL)
+    {
+        if (IsCompatible(node, "brcm,bcm2835-pm-wdt", DeviceTreeBase) ||
+            IsCompatible(node, "brcm,bcm2835-pm", DeviceTreeBase) ||
+            IsCompatible(node, "brcm,bcm2711-pm", DeviceTreeBase) ||
+            IsCompatible(node, "brcm,bcm2712-pm", DeviceTreeBase))
+            address = NodeAddress(node, DeviceTreeBase);
+
+        DT_CloseKey(node);
+    }
+
+    return address;
+}
+
+/* TRUE on the Pi 5 family: the root node is compatible with brcm,bcm2712 */
+static BOOL IsBcm2712(APTR DeviceTreeBase)
+{
+    APTR root = DT_OpenKey("/");
+    BOOL result = FALSE;
+
+    if (root != NULL)
+    {
+        result = IsCompatible(root, "brcm,bcm2712", DeviceTreeBase);
+        DT_CloseKey(root);
+    }
+
+    return result;
+}
+
+/*
+    Finds the way to the firmware of the Raspberry Pi, and the power management
+    block.
+
+    mailbox.resource owns the mailbox where Emu68 has it in its ROM: every
+    request then goes through it, on all the boards. On the Pi 5 family a
+    resource built before its support for that family computed a wrong address
+    and never reaches the firmware: one request tells, and such a resource is
+    then left alone.
+
+    Without the resource the mailbox is driven from here (mbox.c), at the
+    address the device tree gives, and only when the system timer was found
+    too: the waits need a timeout.
 */
 void InitMailBox()
 {
     APTR DeviceTreeBase = OpenResource("devicetree.resource");
-    APTR node = NULL, wdog = NULL, key, prop;
-    ULONG mbox_bus, mbox_cpu = 0, bus;
+    ULONG mailbox, timer;
 
-    MailboxBase = OpenResource("mailbox.resource");
+    MailboxBase = NULL;
     MailBox = NULL;
     MailBoxTimer = NULL;
     PMBase = NULL;
-    PeriSize = 0;
 
     if (DeviceTreeBase == NULL)
         return;
 
-    mbox_bus = AliasBusAddress("mailbox", &node, DeviceTreeBase);
+    PMBase = (APTR)FindWatchdog(DeviceTreeBase);
 
-    if (node == NULL || mbox_bus == 0)
-    {
-        if (node)
-            DT_CloseKey(node);
+    MailboxBase = OpenResource("mailbox.resource");
+
+    if (MailboxBase != NULL && IsBcm2712(DeviceTreeBase) && get_firmware_revision() == 0)
+        MailboxBase = NULL;
+
+    if (MailboxBase != NULL)
         return;
-    }
 
-    /* 1. The address given by Emu68 */
-    if ((key = DT_OpenKey("/emu68")) != NULL)
+    mailbox = FindMailBox(DeviceTreeBase);
+    timer = FindSystemTimer(mailbox, DeviceTreeBase);
+
+    if (mailbox != 0 && timer != 0)
     {
-        APTR child = NULL;
-
-        while (mbox_cpu == 0 && (child = DT_GetChild(key, child)) != NULL)
-        {
-            prop = DT_FindProperty(child, "mbox-reg");
-
-            if (prop != NULL && DT_GetPropLen(prop) >= 4)
-                mbox_cpu = *(const ULONG *)DT_GetPropValue(prop);
-        }
-
-        DT_CloseKey(key);
+        MailBoxTimer = (APTR)(timer + 4);
+        MailBox = (APTR)mailbox;
     }
-
-    if (mbox_cpu != 0)
-    {
-        PeriCpu = mbox_cpu & 0xfff00000;
-        PeriSize = 0x00100000;
-
-        if ((key = DT_OpenKey("/emu68/bcm2712-mmio")) != NULL)
-        {
-            prop = NULL;
-
-            while ((prop = DT_GetProperty(key, prop)) != NULL)
-            {
-                const ULONG *w = DT_GetPropValue(prop); /* CPU high, CPU low, m68k, size */
-
-                if (DT_GetPropLen(prop) == 16 && mbox_cpu >= w[2] && mbox_cpu - w[2] < w[3])
-                {
-                    PeriCpu = w[2];
-                    PeriSize = w[3];
-                    break;
-                }
-            }
-
-            DT_CloseKey(key);
-        }
-
-        PeriBus = mbox_bus - (mbox_cpu - PeriCpu);
-    }
-    else
-    {
-        /* 2. The ranges of the soc node */
-        APTR soc = DT_GetParent(node);
-        APTR root = DT_OpenKey("/");
-
-        if (soc != NULL && root != NULL)
-        {
-            ULONG bus_cells = 1, cpu_cells = 1, size_cells = 1, entry, count, i;
-            const ULONG *v;
-
-            if ((v = DT_GetPropValue(DT_FindProperty(soc, "#address-cells"))) != NULL) bus_cells = *v;
-            if ((v = DT_GetPropValue(DT_FindProperty(soc, "#size-cells"))) != NULL) size_cells = *v;
-            if ((v = DT_GetPropValue(DT_FindProperty(root, "#address-cells"))) != NULL) cpu_cells = *v;
-
-            entry = bus_cells + cpu_cells + size_cells;
-            prop = DT_FindProperty(soc, "ranges");
-            v = prop ? DT_GetPropValue(prop) : NULL;
-            count = (v != NULL && bus_cells != 0 && cpu_cells != 0 && size_cells != 0) ? DT_GetPropLen(prop) / (4 * entry) : 0;
-
-            for (i = 0; i < count && PeriSize == 0; i++, v += entry)
-            {
-                ULONG range_bus = v[bus_cells - 1];
-                ULONG range_size = v[entry - 1];
-                BOOL fits = TRUE;
-                ULONG c;
-
-                /* any non zero word above the lowest one of the CPU address is beyond 4 GB */
-                for (c = 0; c + 1 < cpu_cells; c++)
-                    if (v[bus_cells + c] != 0)
-                        fits = FALSE;
-
-                if (fits && mbox_bus >= range_bus && mbox_bus - range_bus < range_size)
-                {
-                    PeriBus = range_bus;
-                    PeriCpu = v[bus_cells + cpu_cells - 1];
-                    PeriSize = range_size;
-                }
-            }
-        }
-
-        if (root)
-            DT_CloseKey(root);
-    }
-
-    if (PeriSize != 0)
-    {
-        /* The system timer: the node next to the mailbox that is compatible with
-           the BCM2835 one; without such a node, at offset 0x3000 of the megabyte
-           of the mailbox, where all those SoCs have it */
-        APTR soc = DT_GetParent(node);
-        APTR child = NULL;
-        ULONG timer = 0;
-
-        while (soc != NULL && timer == 0 && (child = DT_GetChild(soc, child)) != NULL)
-        {
-            prop = DT_FindProperty(child, "reg");
-
-            if (prop != NULL && DT_GetPropLen(prop) >= 4 && IsCompatible(child, "brcm,bcm2835-system-timer", DeviceTreeBase))
-                timer = PeriAddress(*(const ULONG *)DT_GetPropValue(prop));
-        }
-
-        if (timer == 0)
-            timer = PeriAddress((mbox_bus & 0xfff00000) + 0x3000);
-
-        if (timer != 0)
-            MailBoxTimer = (APTR)(timer + 4);
-
-        if (MailboxBase == NULL && MailBoxTimer != NULL)
-            MailBox = (APTR)PeriAddress(mbox_bus);
-
-        /* The power management block: the node /aliases/watchdog points to, when it
-           is one of those the watchdog registers of reboot_rpi_firmware() belong to */
-        bus = AliasBusAddress("watchdog", &wdog, DeviceTreeBase);
-
-        if (wdog != NULL)
-        {
-            if (bus != 0 && (IsCompatible(wdog, "brcm,bcm2835-pm-wdt", DeviceTreeBase) ||
-                IsCompatible(wdog, "brcm,bcm2835-pm", DeviceTreeBase) ||
-                IsCompatible(wdog, "brcm,bcm2711-pm", DeviceTreeBase) ||
-                IsCompatible(wdog, "brcm,bcm2712-pm", DeviceTreeBase)))
-                PMBase = (APTR)PeriAddress(bus);
-
-            DT_CloseKey(wdog);
-        }
-    }
-
-    DT_CloseKey(node);
 }
 
 unsigned long long getARMCount()
@@ -401,10 +504,50 @@ static inline unsigned long long getM68kCount()
     return u.u64;
 }
 
-unsigned long long getPPCCount()
+/* IDLELO/IDLEHI: the time the 68k spent in STOP, in ticks of the counter of
+   getCounter(). Only where HasIdle says so */
+static inline unsigned long long getM68kIdle()
 {
-    return 0;
+    union {
+        unsigned long long u64;
+        ULONG u32[2];
+    } u;
+    ULONG tmp;
+
+    do {
+        asm volatile("movec #0x1e2, %0":"=r"(u.u32[0]));
+        asm volatile("movec #0x1e1, %0":"=r"(u.u32[1]));
+        asm volatile("movec #0x1e2, %0":"=r"(tmp));
+    } while(tmp != u.u32[0]);
+
+    return u.u64;
 }
+
+/* Run by Supervisor(): d0 becomes 1 when IDLELO can be read. An Emu68 that
+   does not count the idle time (before 4134e35 of its branch 1_1_wip) takes
+   the MOVEC as an illegal instruction: that vector leads here meanwhile, with
+   the interrupts off, and the stack pointer is put back where it was, which
+   drops the frame of the exception. Only d0, d1, a0 and a1 are used */
+asm(
+"       .text                       \n"
+"       .even                       \n"
+"_ProbeM68kIdle:                    \n"
+"       or.w    #0x0700,%sr         \n"
+"       movec   %vbr,%a0            \n"
+"       move.l  16(%a0),-(%sp)      \n"
+"       lea     1f(%pc),%a1         \n"
+"       move.l  %a1,16(%a0)         \n"
+"       move.l  %sp,%d1             \n"
+"       movec   #0x1e1,%d0          \n"
+"       moveq   #1,%d0              \n"
+"       bra.s   2f                  \n"
+"1:     moveq   #0,%d0              \n"
+"2:     move.l  %d1,%sp             \n"
+"       move.l  (%sp)+,16(%a0)      \n"
+"       rte                         \n"
+);
+
+extern ULONG ProbeM68kIdle();
 
 static inline ULONG getJITSize()
 {
@@ -1058,13 +1201,14 @@ ULONG update()
 
     static unsigned long long old_cnt = 0;
     static unsigned long long old_arm_cnt = 0;
-    static unsigned long long old_ppc_cnt = 0;
     static unsigned long long old_m68k_cnt = 0;
+    static unsigned long long old_idle = 0;
     static ULONG old_cmiss;
+    static LONG old_ppc_state = PPCLOAD_PENDING;
 
     unsigned long long arm_cnt = getARMCount();
-    unsigned long long ppc_cnt = getPPCCount();
     unsigned long long m68k_cnt = getM68kCount();
+    unsigned long long idle = HasIdle ? getM68kIdle() : 0;
     unsigned long long cnt = getCounter();
 
     ULONG cmiss = getCMiss() * 1000;
@@ -1078,40 +1222,43 @@ ULONG update()
 
     if (old_arm_cnt != 0 && old_m68k_cnt != 0 && cnt_speed != 0) {
         ULONG delta_arm = arm_cnt - old_arm_cnt;
-        ULONG delta_ppc = ppc_cnt - old_ppc_cnt;
         ULONG delta_m68k = m68k_cnt - old_m68k_cnt;
         ULONG delta_cnt = (cnt - old_cnt);
+        ULONG delta_ticks = delta_cnt;
+        ULONG delta_idle = idle - old_idle;
         ULONG gauge_max;
         ULONG delta_cmiss = cmiss - old_cmiss;
 
-        ULONG mips_arm, mips_m68k, mips_ppc, cmiss_ps;
+        ULONG mips_arm, mips_m68k, cmiss_ps;
 
         // Use divu directly. Doing that in C will make gcc pull 32-bit division for some reason
-        asm volatile("divu.l %1, %0":"=r"(delta_cnt):"r"(cnt_speed),"0"(delta_cnt));
+        asm volatile("divu.l %1, %0":"=d"(delta_cnt):"d"(cnt_speed),"0"(delta_cnt));
         if (delta_cnt == 0)
             delta_cnt = 1; /* avoid divu-by-zero below on a very fast poll tick */
-        asm volatile("divu.l %1, %0":"=r"(mips_arm):"r"(delta_cnt),"0"(delta_arm));
-        asm volatile("divu.l %1, %0":"=r"(mips_ppc):"r"(delta_cnt),"0"(delta_ppc));
-        asm volatile("divu.l %1, %0":"=r"(mips_m68k):"r"(delta_cnt),"0"(delta_m68k));
+        asm volatile("divu.l %1, %0":"=d"(mips_arm):"d"(delta_cnt),"0"(delta_arm));
+        asm volatile("divu.l %1, %0":"=d"(mips_m68k):"d"(delta_cnt),"0"(delta_m68k));
         delta_cnt /= 1000;
         if (delta_cnt == 0)
             delta_cnt = 1;
-        asm volatile("divu.l %1, %0":"=r"(cmiss_ps):"r"(delta_cnt),"0"(delta_cmiss));
+        asm volatile("divu.l %1, %0":"=d"(cmiss_ps):"d"(delta_cnt),"0"(delta_cmiss));
 
         get(MIPS_ARM, MUIA_Gauge_Max, &gauge_max);
         if (mips_arm > gauge_max)
             set(MIPS_ARM, MUIA_Gauge_Max, mips_arm);
         set(MIPS_ARM, MUIA_Gauge_Current, mips_arm);
 
-        get(MIPS_PPC, MUIA_Gauge_Max, &gauge_max);
-        if (mips_ppc > gauge_max)
-            set(MIPS_PPC, MUIA_Gauge_Max, mips_ppc);
-        set(MIPS_PPC, MUIA_Gauge_Current, mips_ppc);
-
         get(MIPS_M68k, MUIA_Gauge_Max, &gauge_max);
         if (mips_m68k > gauge_max)
             set(MIPS_M68k, MUIA_Gauge_Max, mips_m68k);
         set(MIPS_M68k, MUIA_Gauge_Current, mips_m68k);
+
+        /* The load of the 68k: the part of the time that was not spent in STOP */
+        if (HasIdle && delta_ticks != 0)
+        {
+            ULONG idle_pc = (ULONG)(100.0 * (double)delta_idle / (double)delta_ticks + 0.5);
+
+            set(Load_M68k, MUIA_Gauge_Current, idle_pc < 100 ? 100 - idle_pc : 0);
+        }
 
         if (delta_arm != 0)
         {
@@ -1136,6 +1283,41 @@ ULONG update()
         set(JITUsage, MUIA_Gauge_Current, jit_used);
     }
 
+    /* The PowerPC: its own process samples it (ppc.c), with its own clock */
+    if (HasPPC)
+    {
+        struct PPCLoad load;
+        LONG state = PPC_GetLoad(&load);
+        ULONG gauge_max;
+
+        if (state == PPCLOAD_VALID)
+        {
+            get(MIPS_PPC, MUIA_Gauge_Max, &gauge_max);
+            if (load.pl_MIPS > gauge_max)
+                set(MIPS_PPC, MUIA_Gauge_Max, load.pl_MIPS);
+            set(MIPS_PPC, MUIA_Gauge_Current, load.pl_MIPS);
+            set(Load_PPC, MUIA_Gauge_Current, load.pl_BusyKnown ? load.pl_Busy : 0);
+        }
+        else if (state == PPCLOAD_SILENT)
+        {
+            set(MIPS_PPC, MUIA_Gauge_Current, 0);
+            set(Load_PPC, MUIA_Gauge_Current, 0);
+        }
+
+        /* The texts only when they change: a PowerPC core that is kept busy or
+           lost does not answer, and its idle time is not counted by the first
+           versions of Emu68 that have a PowerPC */
+        if (state != PPCLOAD_PENDING && state != old_ppc_state)
+        {
+            BOOL valid = state == PPCLOAD_VALID;
+
+            set(MIPS_PPC, MUIA_Gauge_InfoText, (ULONG)(valid ? "%ld MIPS" : "no answer"));
+            set(Load_PPC, MUIA_Gauge_InfoText,
+                (ULONG)(!valid ? "no answer" : load.pl_BusyKnown ? "%ld%%" : "unknown"));
+            old_ppc_state = state;
+        }
+    }
+
     if (MailBox || MailboxBase)
     {
         ULONG temp = get_core_temperature();
@@ -1150,6 +1332,11 @@ ULONG update()
             if (temp_c > gauge_max)
                 set(CoreTemp, MUIA_Gauge_Max, temp_c);
             set(CoreTemp, MUIA_Gauge_Current, temp_c);
+
+            UpdateRange(&TempRange, temp_c);
+            _sprintf(TempText, "%ld\xB0" "C   (min: %ld, max: %ld)",
+                temp_c, TempRange.min, TempRange.max);
+            set(CoreTemp, MUIA_Gauge_InfoText, (ULONG)TempText);
         }
 
         if (volt != 0)
@@ -1160,6 +1347,37 @@ ULONG update()
             if (volt_mv > gauge_max)
                 set(CoreVolt, MUIA_Gauge_Max, volt_mv);
             set(CoreVolt, MUIA_Gauge_Current, volt_mv);
+
+            UpdateRange(&VoltRange, volt_mv);
+            _sprintf(VoltText, "%ld mV   (min: %ld, max: %ld)", volt_mv, VoltRange.min, VoltRange.max);
+            set(CoreVolt, MUIA_Gauge_InfoText, (ULONG)VoltText);
+        }
+
+        {
+            ULONG flags;
+
+            if (get_throttled(&flags))
+            {
+                char now[40], boot[40];
+
+                FlagNames(now, flags & 0xf);
+                FlagNames(boot, (flags >> 16) & 0xf);
+                _sprintf(ThrottleText, "now: %s; since boot: %s", now, boot);
+                set(ThrottleValue, MUIA_Text_Contents, (ULONG)ThrottleText);
+            }
+        }
+
+        if (HasSupply)
+        {
+            ULONG mv = get_supply_voltage();
+
+            if (mv != 0)
+            {
+                UpdateRange(&SupplyRange, mv);
+                FormatSupply(mv);
+                set(SupplyVolt, MUIA_Gauge_Current, mv);
+                set(SupplyVolt, MUIA_Gauge_InfoText, (ULONG)SupplyText);
+            }
         }
 
         /* Measured ARM clock, in MHz. The gauge's max starts at the firmware's
@@ -1180,6 +1398,7 @@ ULONG update()
 
     old_arm_cnt = arm_cnt;
     old_m68k_cnt = m68k_cnt;
+    old_idle = idle;
     old_cnt = cnt;
     old_cmiss = cmiss;
 }
@@ -1828,22 +2047,36 @@ ULONG DoRebootRPi()
    only the rows whose "Edit" menu checkbox is on. Removing every row first
    and re-adding the visible ones (rather than leaving untouched rows alone)
    guarantees the on-screen order never drifts, since OM_ADDMEMBER always
-   appends at the end of the list */
-ULONG RebuildCPURows()
+   appends at the end of the list. "all" puts every row back, whatever the
+   menu says: a row that is not in the group is not disposed with it */
+static void SetCPURows(BOOL all)
 {
     ULONG show68k, showPPC, showARM, showEff;
+    BOOL show68kLoad, showPPCLoad;
 
     get(MenuShow68k, MUIA_Menuitem_Checked, &show68k);
     get(MenuShowPPC, MUIA_Menuitem_Checked, &showPPC);
     get(MenuShowARM, MUIA_Menuitem_Checked, &showARM);
     get(MenuShowEff, MUIA_Menuitem_Checked, &showEff);
 
+    /* no PowerPC: no PPC row; no idle time counted: no load row for the 68k */
+    showPPC = showPPC && HasPPC;
+    show68kLoad = show68k && HasIdle;
+    showPPCLoad = showPPC;
+
+    if (all)
+        show68k = showPPC = showARM = showEff = show68kLoad = showPPCLoad = TRUE;
+
     DoMethod(CPUGroup, MUIM_Group_InitChange);
 
     DoMethod(CPUGroup, OM_REMMEMBER, (ULONG)Label68k);
     DoMethod(CPUGroup, OM_REMMEMBER, (ULONG)MIPS_M68k);
+    DoMethod(CPUGroup, OM_REMMEMBER, (ULONG)Label68kLoad);
+    DoMethod(CPUGroup, OM_REMMEMBER, (ULONG)Load_M68k);
     DoMethod(CPUGroup, OM_REMMEMBER, (ULONG)LabelPPC);
     DoMethod(CPUGroup, OM_REMMEMBER, (ULONG)MIPS_PPC);
+    DoMethod(CPUGroup, OM_REMMEMBER, (ULONG)LabelPPCLoad);
+    DoMethod(CPUGroup, OM_REMMEMBER, (ULONG)Load_PPC);
     DoMethod(CPUGroup, OM_REMMEMBER, (ULONG)LabelARM);
     DoMethod(CPUGroup, OM_REMMEMBER, (ULONG)MIPS_ARM);
     DoMethod(CPUGroup, OM_REMMEMBER, (ULONG)LabelEff);
@@ -1855,10 +2088,22 @@ ULONG RebuildCPURows()
         DoMethod(CPUGroup, OM_ADDMEMBER, (ULONG)MIPS_M68k);
     }
 
+    if (show68kLoad)
+    {
+        DoMethod(CPUGroup, OM_ADDMEMBER, (ULONG)Label68kLoad);
+        DoMethod(CPUGroup, OM_ADDMEMBER, (ULONG)Load_M68k);
+    }
+
     if (showPPC)
     {
         DoMethod(CPUGroup, OM_ADDMEMBER, (ULONG)LabelPPC);
         DoMethod(CPUGroup, OM_ADDMEMBER, (ULONG)MIPS_PPC);
+    }
+
+    if (showPPCLoad)
+    {
+        DoMethod(CPUGroup, OM_ADDMEMBER, (ULONG)LabelPPCLoad);
+        DoMethod(CPUGroup, OM_ADDMEMBER, (ULONG)Load_PPC);
     }
 
     if (showARM)
@@ -1874,6 +2119,11 @@ ULONG RebuildCPURows()
     }
 
     DoMethod(CPUGroup, MUIM_Group_ExitChange);
+}
+
+ULONG RebuildCPURows()
+{
+    SetCPURows(FALSE);
 
     return 0;
 }
@@ -2093,11 +2343,54 @@ static void GetEmu68VersionLine(char *buf)
 
     if (DeviceTreeBase && (key = DT_OpenKey("/emu68")))
     {
-        APTR prop = DT_FindProperty(key, "version");
+        APTR prop = DT_FindProperty(key, "idstring");
+        APTR vprop = DT_FindProperty(key, "version");
 
-        if (prop)
+        /* "$VER: Emu68 1.1.0-beta.2 (20.12.2026) git:08bb00d,dirty": the version
+           and the date, then the git hash on a line of its own */
+        if (prop && DT_GetPropValue(prop))
         {
-            struct Emu68VersionStruct *ver = (struct Emu68VersionStruct *)DT_GetPropValue(prop);
+            CONST_STRPTR id = DT_GetPropValue(prop);
+            char version[48], git[40];
+            ULONG n = 0, g = 0;
+
+            git[0] = 0;
+
+            if (id[0] == '$' && id[1] == 'V' && id[2] == 'E' && id[3] == 'R' && id[4] == ':')
+                id += 5;
+            while (*id == ' ') id++;
+            if (id[0] == 'E' && id[1] == 'm' && id[2] == 'u' && id[3] == '6' && id[4] == '8')
+                id += 5;
+            while (*id == ' ') id++;
+
+            while (*id && n < sizeof(version) - 1)
+            {
+                if (id[0] == ' ' && id[1] == 'g' && id[2] == 'i' && id[3] == 't' && id[4] == ':')
+                {
+                    id++;
+                    while (*id && g < sizeof(git) - 1)
+                        git[g++] = *id++;
+                    break;
+                }
+                version[n++] = *id++;
+            }
+
+            version[n] = 0;
+            git[g] = 0;
+
+            if (n != 0)
+            {
+                if (git[0])
+                    _sprintf(buf, "Emu68 version %s\n\33c%s", version, git);
+                else
+                    _sprintf(buf, "Emu68 version %s", version);
+                vprop = NULL;
+            }
+        }
+
+        if (vprop && DT_GetPropValue(vprop) && DT_GetPropLen(vprop) >= sizeof(struct Emu68VersionStruct))
+        {
+            struct Emu68VersionStruct *ver = (struct Emu68VersionStruct *)DT_GetPropValue(vprop);
 
             _sprintf(buf, "Emu68 version %ld.%ld.%ld", ver->ver_major, ver->ver_minor, ver->ver_patch);
         }
@@ -2272,8 +2565,6 @@ struct SystemPageInfo {
     char uptime[48];
     char serial[24];
     char mac[24];
-    char turbo[16];
-    char overVoltage[16];
 };
 
 /* Decodes the mailbox board revision word and gathers every System page field,
@@ -2301,7 +2592,6 @@ static void GetSystemPageInfo(struct SystemPageInfo *info)
     CONST_STRPTR cpu = GetDTString("/cpus/cpu@0", "compatible", "unknown");
 
     ULONG rev = get_board_revision();
-    ULONG overVoltage = (rev >> 31) & 1;
     ULONG manufacturer = (rev >> 16) & 0xf;
     ULONG processor = (rev >> 12) & 0xf;
     ULONG type = (rev >> 4) & 0xff;
@@ -2338,7 +2628,12 @@ static void GetSystemPageInfo(struct SystemPageInfo *info)
         FormatMemoryGB(sizeRPI, rpiTotal);
         FormatSizeWhole(sizeGPU, vcMem);
     }
-    _sprintf(info->memory, "System %s, GPU %s", sizeRPI, sizeGPU);
+    {
+        /* bits 20-22 of the revision code: the RAM of the board, as sold */
+        static const char *boardRam[] = { "256 MB", "512 MB", "1 GB", "2 GB", "4 GB", "8 GB", "16 GB", "?" };
+
+        _sprintf(info->memory, "RAM %s, System %s, GPU %s", boardRam[(rev >> 20) & 7], sizeRPI, sizeGPU);
+    }
 
     {
         ULONG fbWidth, fbHeight;
@@ -2358,10 +2653,6 @@ static void GetSystemPageInfo(struct SystemPageInfo *info)
     _sprintf(info->mac, "%02lx:%02lx:%02lx:%02lx:%02lx:%02lx",
         (hi >> 24) & 0xff, (hi >> 16) & 0xff, (hi >> 8) & 0xff, hi & 0xff,
         (lo >> 24) & 0xff, (lo >> 16) & 0xff);
-
-    _sprintf(info->turbo, "%s", get_turbo_mode() == 0 ? "Disabled" : "Enabled");
-    /* Bit 31 of the revision code is "overvoltage NOT allowed": 0 allows it */
-    _sprintf(info->overVoltage, "%s", overVoltage ? "Not allowed" : "Allowed");
 }
 
 void MUIMain()
@@ -2372,7 +2663,7 @@ void MUIMain()
 
     Object *updaterObj;
     struct MUI_InputHandlerNode ihn;
-    static char emu68VersionLine[64];
+    static char emu68VersionLine[128];
     static char aboutBody[256];
     static struct SystemPageInfo sysInfo;
     LONG cpuLabelWidth = 108; /* fallback if LockPubScreen fails */
@@ -2405,6 +2696,15 @@ void MUIMain()
         emu68VersionLine);
 
     GetSystemPageInfo(&sysInfo);
+
+    /* the 5 V row is only there when the board has a PMIC that answers */
+    HasSupply = get_supply_voltage() != 0;
+
+    /* The rows of the PowerPC need powerpc.library (Emu68 has it in its ROM
+       with dtoverlay=emu68,ppc_enable), the load of the 68k an Emu68 that
+       counts its idle time. The preview shows every row */
+    HasPPC = previewOnly || PPC_Start();
+    HasIdle = previewOnly || Supervisor(ProbeM68kIdle) != 0;
 
     if (logSlider) {
         app = ApplicationObject, 
@@ -2487,6 +2787,7 @@ void MUIMain()
                             MUIA_Menuitem_Checkit, TRUE,
                             MUIA_Menuitem_Toggle, TRUE,
                             MUIA_Menuitem_Checked, ShowPPCDefault,
+                            MUIA_Menuitem_Enabled, HasPPC,
                         End,
                         MUIA_Family_Child, MenuShowARM = MenuitemObject,
                             MUIA_Menuitem_Title, (ULONG)"Display ARM status",
@@ -2537,6 +2838,14 @@ void MUIMain()
                                             MUIA_Gauge_Horiz, TRUE,
                                             MUIA_Gauge_InfoText, (LONG)"%ld MIPS",
                                         End,
+                                        Child, Label68kLoad = CPULabel("68K load:"),
+                                        Child, Load_M68k = GaugeObject,
+                                            GaugeFrame,
+                                            MUIA_Gauge_Max, 100,
+                                            MUIA_Gauge_Current, 0,
+                                            MUIA_Gauge_Horiz, TRUE,
+                                            MUIA_Gauge_InfoText, (LONG)"%ld%%",
+                                        End,
                                         Child, LabelPPC = CPULabel("PPC speed:"),
                                         Child, MIPS_PPC = GaugeObject,
                                             GaugeFrame,
@@ -2544,6 +2853,14 @@ void MUIMain()
                                             MUIA_Gauge_Current, 0,
                                             MUIA_Gauge_Horiz, TRUE,
                                             MUIA_Gauge_InfoText, (LONG)"%ld MIPS",
+                                        End,
+                                        Child, LabelPPCLoad = CPULabel("PPC load:"),
+                                        Child, Load_PPC = GaugeObject,
+                                            GaugeFrame,
+                                            MUIA_Gauge_Max, 100,
+                                            MUIA_Gauge_Current, 0,
+                                            MUIA_Gauge_Horiz, TRUE,
+                                            MUIA_Gauge_InfoText, (LONG)"%ld%%",
                                         End,
                                         Child, LabelARM = CPULabel("ARM speed:"),
                                         Child, MIPS_ARM = GaugeObject,
@@ -2580,7 +2897,7 @@ void MUIMain()
                                             MUIA_Gauge_Max, 100,
                                             MUIA_Gauge_Current, 0,
                                             MUIA_Gauge_Horiz, TRUE,
-                                            MUIA_Gauge_InfoText, (LONG)"%ld\xB0" "C",
+                                            MUIA_Gauge_InfoText, (LONG)TempText,
                                         End,
                                         Child, StatusLabel("Voltage:"),
                                         Child, CoreVolt = GaugeObject,
@@ -2588,8 +2905,16 @@ void MUIMain()
                                             MUIA_Gauge_Max, 1500,
                                             MUIA_Gauge_Current, 0,
                                             MUIA_Gauge_Horiz, TRUE,
-                                            MUIA_Gauge_InfoText, (LONG)"%ld mV",
+                                            MUIA_Gauge_InfoText, (LONG)VoltText,
                                         End,
+                                        Child, HasSupply ? StatusLabel("Supply:") : HSpace(0),
+                                        Child, HasSupply ? (SupplyVolt = GaugeObject,
+                                            GaugeFrame,
+                                            MUIA_Gauge_Max, 5500,
+                                            MUIA_Gauge_Current, 0,
+                                            MUIA_Gauge_Horiz, TRUE,
+                                            MUIA_Gauge_InfoText, (LONG)SupplyText,
+                                        End) : HSpace(0),
                                     End,
                                 End,
 								Child, StatusSpacer = VSpace(0),
@@ -2755,16 +3080,14 @@ void MUIMain()
                                         Child, InfoValue(sysInfo.frame),
                                         Child, InfoLabel("Firmware:"),
                                         Child, InfoValue(sysInfo.firmware),
-                                        Child, InfoLabel("Uptime:"),
-                                        Child, InfoValue(sysInfo.uptime),
                                         Child, InfoLabel("Serial-number:"),
                                         Child, InfoValue(sysInfo.serial),
                                         Child, InfoLabel("MAC address:"),
                                         Child, InfoValue(sysInfo.mac),
-                                        Child, InfoLabel("Turbo mode:"),
-                                        Child, InfoValue(sysInfo.turbo),
-                                        Child, InfoLabel("Over voltage:"),
-                                        Child, InfoValue(sysInfo.overVoltage),
+                                        Child, InfoLabel("Throttle:"),
+                                        Child, ThrottleValue = InfoValue(ThrottleText),
+                                        Child, InfoLabel("Uptime:"),
+                                        Child, InfoValue(sysInfo.uptime),
 										Child, VSpace(0),
                                         End,
                                     End,
@@ -3012,17 +3335,24 @@ void MUIMain()
                             break;
                     }
                 }
-                if (!previewOnly) {
-                    DoMethod(app, MUIM_Application_RemInputHandler, &ihn);
-                }
                 set(MainWindow, MUIA_Window_Open, FALSE);
             }
+            if (!previewOnly)
+                DoMethod(app, MUIM_Application_RemInputHandler, &ihn);
+
+            /* the rows that are hidden are not in the group: put them back,
+               they are disposed with it */
+            SetCPURows(TRUE);
             MUI_DisposeObject(app);
         }
+
         MUI_DeleteCustomClass(logSlider);
         MUI_DeleteCustomClass(updater);
         MUI_DeleteCustomClass(emuLogo);
     }
+
+    /* once the window is closed: it waits for the call the reader is in */
+    PPC_Stop();
 }
 
 struct TextAttr Topaz8 = { "topaz.font", 8, 0, 0, };
